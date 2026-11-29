@@ -2,7 +2,8 @@ import { problem } from "./security";
 
 export const UUID =
   /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const columns = "id, name, size, sha256, createdAt, expiresAt";
+const base = "id, name, size, sha256, createdAt, expiresAt";
+const columns = `${base}, EXISTS(SELECT 1 FROM share WHERE fileId=file.id) AS public`;
 interface FileRecord {
   id: string;
   name: string;
@@ -10,7 +11,10 @@ interface FileRecord {
   sha256: string;
   createdAt: number;
   expiresAt: number;
+  public?: number | boolean;
 }
+
+const shown = (file: FileRecord) => ({ ...file, public: !!file.public });
 
 function filename(value: string | null) {
   const name =
@@ -38,6 +42,9 @@ export async function upload(request: Request, env: Env, ownerId: string) {
   ) {
     return problem(400, "Invalid checksum or retention");
   }
+  const share = request.headers.get("x-file-public");
+  if (share !== null && share !== "1")
+    return problem(400, "Invalid public flag");
   let name: string;
   try {
     name = filename(request.headers.get("x-file-name"));
@@ -74,12 +81,17 @@ export async function upload(request: Request, env: Env, ownerId: string) {
     }
     const completed = Date.now();
     const file = await env.DB.prepare(
-      `UPDATE file SET state='ready', createdAt=?, expiresAt=? WHERE id=? AND state='uploading' AND expiresAt>? RETURNING ${columns}`,
+      `UPDATE file SET state='ready', createdAt=?, expiresAt=? WHERE id=? AND state='uploading' AND expiresAt>? RETURNING ${base}`,
     )
       .bind(completed, completed + Number(retention) * 1000, id, completed)
       .first<FileRecord>();
     if (!file) throw new Error("Upload expired or revoked");
-    return Response.json({ file }, { status: 201 });
+    if (!share) return Response.json({ file: shown(file) }, { status: 201 });
+    const url = await createShare(env, file);
+    return Response.json(
+      { file: { ...file, public: true }, url },
+      { status: 201 },
+    );
   } catch {
     // Revoke first; even failure to delete R2 bytes cannot make them downloadable.
     await env.DB.prepare(
@@ -108,7 +120,7 @@ export async function listFiles(
   )
     .bind(ownerId, Date.now(), cursor ?? "")
     .all<FileRecord>();
-  const files = results.slice(0, 100);
+  const files = results.slice(0, 100).map(shown);
   return Response.json({
     files,
     nextCursor: results.length > 100 ? files[99].id : null,
@@ -131,10 +143,18 @@ export async function readFile(
 ) {
   const file = await findFile(env, ownerId, id);
   if (!file) return problem(404, "File unavailable");
-  if (!content) return Response.json({ file });
-  const object = await env.FILES.get(`files/${id}`);
-  // A deletion/expiry during the R2 read must not resurrect access.
-  if (!object || !(await findFile(env, ownerId, id))) {
+  if (!content) return Response.json({ file: shown(file) });
+  return serve(env, file, () => findFile(env, ownerId, id));
+}
+
+async function serve(
+  env: Env,
+  file: FileRecord,
+  recheck: () => Promise<unknown>,
+) {
+  const object = await env.FILES.get(`files/${file.id}`);
+  // A deletion/expiry/unshare during the R2 read must not resurrect access.
+  if (!object || !(await recheck())) {
     await object?.body.cancel();
     return problem(404, "File unavailable");
   }
@@ -143,7 +163,7 @@ export async function readFile(
       "content-type": "application/octet-stream",
       "content-length": String(object.size),
       "x-file-sha256": file.sha256,
-      "content-disposition": `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(file.name).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16)}`)}`,
+      "content-disposition": `attachment; filename="${file.name.replace(/[^\w.-]/g, "_").replace(/^[.-]/, "_")}"; filename*=UTF-8''${encodeURIComponent(file.name).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16)}`)}`,
     },
   });
 }
@@ -154,8 +174,71 @@ export async function deleteFile(env: Env, ownerId: string, id: string) {
   )
     .bind(Date.now(), id, ownerId)
     .first();
-  if (row) await env.FILES.delete(`files/${id}`);
+  if (row) {
+    await env.DB.prepare("DELETE FROM share WHERE fileId=?").bind(id).run();
+    await env.FILES.delete(`files/${id}`);
+  }
   return Response.json({ deleted: true });
+}
+
+const SHARE = /^[A-Za-z0-9_-]{43}$/;
+
+async function tokenHash(token: string) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token),
+  );
+  return [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+// A link is a 256-bit bearer capability; only its hash is stored, so a link
+// cannot be shown again, only replaced. The trailing name lets curl -O and
+// browsers pick a sensible filename; it is ignored when serving.
+async function createShare(env: Env, file: FileRecord) {
+  const token = btoa(
+    String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))),
+  )
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+  await env.DB.prepare("INSERT INTO share VALUES (?, ?, ?)")
+    .bind(await tokenHash(token), file.id, Date.now())
+    .run();
+  // URL parsing would collapse a "." or ".." segment into the token path.
+  const segment = /^\.{1,2}$/.test(file.name) ? "file" : file.name;
+  return `${env.PUBLIC_ORIGIN}/d/${token}/${encodeURIComponent(segment)}`;
+}
+
+export async function shareFile(env: Env, ownerId: string, id: string) {
+  const file = await findFile(env, ownerId, id);
+  if (!file) return problem(404, "File unavailable");
+  const url = await createShare(env, file);
+  return Response.json({ url, expiresAt: file.expiresAt }, { status: 201 });
+}
+
+export async function unshareFile(env: Env, ownerId: string, id: string) {
+  await env.DB.prepare(
+    "DELETE FROM share WHERE fileId IN (SELECT id FROM file WHERE id=? AND ownerId=?)",
+  )
+    .bind(id, ownerId)
+    .run();
+  return Response.json({ unshared: true });
+}
+
+export async function publicFile(env: Env, token: string) {
+  if (!SHARE.test(token)) return problem(404, "File unavailable");
+  const hash = await tokenHash(token);
+  const find = () =>
+    env.DB.prepare(
+      `SELECT ${base} FROM file WHERE state='ready' AND expiresAt>? AND id=(SELECT fileId FROM share WHERE tokenHash=?)`,
+    )
+      .bind(Date.now(), hash)
+      .first<FileRecord>();
+  const file = await find();
+  if (!file) return problem(404, "File unavailable");
+  return serve(env, file, find);
 }
 
 export async function sweep(env: Env) {

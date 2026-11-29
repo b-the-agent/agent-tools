@@ -9,6 +9,7 @@ import {
   FilesError,
   jsonOutput,
   origin,
+  publicUrl,
   requireValue,
   retention,
   token,
@@ -17,9 +18,11 @@ import {
 
 const help = `files login --server ORIGIN [--allow-http]
 files status
-files upload PATH [--expires 24h]
-files download ID --output PATH
+files upload PATH [--expires 24h] [--public]
+files download ID [--output PATH]
 files list [--cursor CURSOR]
+files share ID
+files unshare ID
 files delete ID
 files logout
 
@@ -29,6 +32,10 @@ development with --allow-http. FILES_STATE_DIR overrides private local state.
 For unattended use, set FILES_TOKEN and FILES_SERVER through your secret manager.
 They override saved login without writing state; login/logout require them unset.
 Environment authentication requires HTTPS, including during development.
+Download saves to --output, or to the file's sanitized original name in the
+current directory; it never overwrites. --public and share print a link anyone
+can download without credentials until the file expires or is deleted, or
+until unshare revokes all of its links. Treat each link like a password.
 Transfer output is JSON; errors and login instructions go to stderr.`;
 
 function argumentsFor(argv) {
@@ -36,10 +43,12 @@ function argumentsFor(argv) {
   const definitions = {
     login: { server: { type: "string" }, "allow-http": { type: "boolean" } },
     status: {},
-    upload: { expires: { type: "string" } },
+    upload: { expires: { type: "string" }, public: { type: "boolean" } },
     download: { output: { type: "string" } },
     list: { cursor: { type: "string" } },
     delete: {},
+    share: {},
+    unshare: {},
     logout: {},
   };
   requireValue(
@@ -63,19 +72,17 @@ function argumentsFor(argv) {
     new Set(options.map((item) => item.name)).size === options.length,
     "Duplicate command option.",
   );
-  const expected = ["upload", "download", "delete"].includes(action) ? 1 : 0;
+  const withId = ["download", "delete", "share", "unshare"].includes(action);
+  const expected = withId || action === "upload" ? 1 : 0;
   requireValue(
     parsed.positionals.length === expected,
     "Incorrect positional arguments; use files --help.",
   );
   const positional = parsed.positionals[0];
-  if (action === "delete" || action === "download")
+  if (withId)
     requireValue(UUID.test(positional), "File ID must be a UUID, not a URL.");
   if (action === "download")
-    requireValue(
-      Boolean(parsed.values.output),
-      "Download requires --output PATH.",
-    );
+    requireValue(parsed.values.output !== "", "Output path is empty.");
   if (action === "login")
     parsed.values.server = origin(
       parsed.values.server,
@@ -144,9 +151,33 @@ async function main(argv, signal, secrets) {
     "Saved login expired; login again.",
   );
   if (action === "upload")
-    return upload(client, positional, values.expires, signal);
+    return upload(
+      client,
+      positional,
+      values.expires,
+      values.public === true,
+      signal,
+    );
   if (action === "download")
     return download(client, positional, values.output, signal);
+  if (action === "share") {
+    const result = await client.request(`/api/files/${positional}/share`, {
+      method: "POST",
+      statuses: [201],
+    });
+    requireValue(Number.isSafeInteger(result?.expiresAt));
+    return {
+      url: publicUrl(result.url, credentials.server),
+      expiresAt: result.expiresAt,
+    };
+  }
+  if (action === "unshare") {
+    const result = await client.request(`/api/files/${positional}/share`, {
+      method: "DELETE",
+    });
+    requireValue(result?.unshared === true);
+    return { unshared: true };
+  }
   if (action === "delete") {
     const result = await client.request(`/api/files/${positional}`, {
       method: "DELETE",

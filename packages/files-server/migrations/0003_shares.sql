@@ -1,0 +1,6 @@
+CREATE TABLE share (
+  tokenHash TEXT PRIMARY KEY NOT NULL,
+  fileId TEXT NOT NULL REFERENCES file(id) ON DELETE CASCADE,
+  createdAt INTEGER NOT NULL
+);
+CREATE INDEX share_file ON share(fileId);

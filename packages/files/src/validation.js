@@ -78,9 +78,46 @@ export function fileMetadata(value, id) {
       Number.isSafeInteger(value.expiresAt) &&
       value.expiresAt >= value.createdAt,
   );
+  requireValue(value.public === undefined || typeof value.public === "boolean");
   // Never echo additional response fields (which may contain session credentials).
   const { name, size, sha256, createdAt, expiresAt } = value;
-  return { id: value.id, name, size, sha256, createdAt, expiresAt };
+  const file = { id: value.id, name, size, sha256, createdAt, expiresAt };
+  return value.public === undefined ? file : { ...file, public: value.public };
+}
+
+export function publicUrl(value, server) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new FilesError("Invalid service response.");
+  }
+  requireValue(
+    url.origin === server &&
+      url.href === value &&
+      /^\/d\/[A-Za-z0-9_-]{43}\/[^/]*$/.test(url.pathname) &&
+      !url.search &&
+      !url.hash,
+  );
+  return value;
+}
+
+// Turn an untrusted remote filename into one entry in the current directory:
+// no separators, controls, bidi overrides, leading dots (.., .git, .bashrc) or
+// leading dashes (option-like names such as -rf),
+// at most 255 UTF-8 bytes, keeping a short extension when truncating.
+export function localName(name, id) {
+  const cleaned = name
+    .replace(/[\p{C}]/gu, "")
+    .replace(/[/\\]/g, "_")
+    .trim()
+    .replace(/^[.-]+/, (prefix) => "_".repeat(prefix.length));
+  const extension = /\.[^.]{1,16}$/.exec(cleaned)?.[0] ?? "";
+  let stem = [...cleaned.slice(0, cleaned.length - extension.length)];
+  while (stem.length && Buffer.byteLength(stem.join("") + extension) > 255)
+    stem.pop();
+  const result = stem.join("") + extension;
+  return result && result !== extension ? result : `file-${id}${extension}`;
 }
 
 export function jsonOutput(value, secrets = []) {

@@ -38,7 +38,9 @@ escape a later cleanup. R2 reconciliation also catches orphaned writes.
 
 GET /api/files lists completed owner files, paginated by ID. GET /api/files/:id
 returns metadata, GET /api/files/:id/content streams an attachment, DELETE revokes
-before deleting bytes. IDs alone are not credentials. No share links, MCP,
+before deleting bytes. IDs alone are not credentials. POST/DELETE /api/files/:id/share create and
+revoke opt-in public links (`/d/<token>/<name>`), which are hashed 256-bit
+capabilities bounded by the file's lifetime. No MCP,
 webhooks, E2EE, antivirus or multipart/resumable upload in this first version.
 Interrupted upload retries create a new file; they do not overwrite an existing one.
 

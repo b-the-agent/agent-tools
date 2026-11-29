@@ -17,6 +17,8 @@ ports, or replace a running service.
 | [switchboard](packages/switchboard/README.md)       | Phone questions, steering, and stop acknowledgements  | An existing Switchboard backend                 |
 | [artifacts](packages/artifacts/README.md)           | Versioned HTML/Markdown publishing through OAuth MCP  | Bun, persistent storage, HTTPS wildcard ingress |
 | [uploads](packages/uploads/README.md)               | Single-use file uploads, expiry, and signed webhooks  | Cloudflare Workers, Durable Objects, and R2     |
+| [files](packages/files/README.md)                   | Authenticated file transfers and public share links   | A deployed files-server and an approved login   |
+| [files-server](packages/files-server/README.md)     | Private file service with device login and R2 storage | Cloudflare Workers, D1, and R2                  |
 
 ## Install and update
 

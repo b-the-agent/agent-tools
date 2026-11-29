@@ -29,6 +29,7 @@ const privateKey = new URL("./fixtures/localhost-key.pem", import.meta.url);
 const ID = "1b5b1b96-9572-4fb4-af3a-b08fae1c81c7";
 const TOKEN = "synthetic-secret-token";
 const DEVICE = "synthetic-device-secret";
+const LINK = "L".repeat(43);
 const bytes = Buffer.from("hello files\n");
 const sha256 = createHash("sha256").update(bytes).digest("hex");
 const metadata = {
@@ -99,9 +100,16 @@ async function fixture(t, handler = () => false, secure = false) {
             size: body.length,
             sha256: req.headers["x-file-sha256"],
           },
+          ...(req.headers["x-file-public"] === "1"
+            ? { url: `${origin}/d/${LINK}/a.txt` }
+            : {}),
         },
         201,
       );
+    if (req.url === `/api/files/${ID}/share` && req.method === "POST")
+      return json({ url: `${origin}/d/${LINK}/a.txt`, expiresAt: 5 }, 201);
+    if (req.url === `/api/files/${ID}/share` && req.method === "DELETE")
+      return json({ unshared: true });
     if (req.url === `/api/files/${ID}` && req.method === "DELETE")
       return json({ deleted: true });
     if (req.url === `/api/files/${ID}`) return json({ file: metadata });
@@ -131,6 +139,7 @@ async function fixture(t, handler = () => false, secure = false) {
   function start(args, env = {}) {
     // Deliberately do not inherit HOME, XDG_CONFIG_HOME, FILES_*, proxy or Node options.
     const child = spawn(process.execPath, [cli, ...args], {
+      cwd: root,
       env: {
         PATH: process.env.PATH,
         HOME: root,
@@ -372,6 +381,78 @@ test("download verifies metadata and content before committing a private explici
   assert.deepEqual((await readdir(f.root)).sort(), ["chosen.bin", "state"]);
 });
 
+test("download without --output saves the sanitized original name in the current directory", async (t) => {
+  const f = await fixture(t);
+  await f.seed();
+  const first = success(await f.run(["download", ID]));
+  assert.equal(first.output, join(f.root, "___untrusted.txt"));
+  assert.deepEqual(await readFile(first.output), bytes);
+  assert.equal((await lstat(first.output)).mode & 0o777, 0o600);
+  failure(await f.run(["download", ID]), /___untrusted\.txt already exists/);
+  assert.deepEqual(await readFile(first.output), bytes);
+});
+
+test("remote names cannot escape, hide, or overflow the download directory", async () => {
+  const { localName } = await import("../src/validation.js");
+  const cases = [
+    ["report (final).pdf", "report (final).pdf"],
+    ["../../etc/passwd", "___.._etc_passwd"],
+    ["..", "__"],
+    [".git", "_git"],
+    ["--help.txt", "__help.txt"],
+    ["a\\b\u0000c\u202ed.txt", "a_bcd.txt"],
+    ["\u0007 \t", `file-${ID}`],
+    [".", "_"],
+  ];
+  for (const [remote, local] of cases)
+    assert.equal(localName(remote, ID), local);
+  const long = localName(`${"雪".repeat(180)}.tar.gz`, ID);
+  assert.ok(Buffer.byteLength(long) <= 255);
+  assert.match(long, /^雪+\.gz$/);
+});
+
+test("share, unshare and upload --public return only same-origin public links", async (t) => {
+  const f = await fixture(t);
+  await f.seed();
+  const path = join(f.root, "a.txt");
+  await writeFile(path, bytes);
+  const link = `${f.origin}/d/${LINK}/a.txt`;
+  assert.deepEqual(success(await f.run(["share", ID])), {
+    url: link,
+    expiresAt: 5,
+  });
+  assert.deepEqual(success(await f.run(["unshare", ID])), { unshared: true });
+  const uploaded = success(await f.run(["upload", path, "--public"]));
+  assert.equal(uploaded.url, link);
+  assert.equal(f.requests.at(-1).headers["x-file-public"], "1");
+  success(await f.run(["upload", path]));
+  assert.equal(f.requests.at(-1).headers["x-file-public"], undefined);
+  const old = await fixture(t, ({ req, json }) =>
+    req.method === "POST"
+      ? (json({ file: { ...metadata, name: "a.txt" } }, 201), true)
+      : false,
+  );
+  await old.seed();
+  failure(
+    await old.run(["upload", path, "--public"]),
+    new RegExp(`Uploaded ${ID}, but the service returned no public link`),
+  );
+  for (const url of [
+    `https://evil.example/d/${LINK}/a.txt`,
+    `${f.origin}/api/files/${ID}/content`,
+    `${f.origin}/d/${LINK}/a.txt?token=x`,
+    `${f.origin}/d/short/a.txt`,
+  ]) {
+    const g = await fixture(t, ({ req, json }) =>
+      req.url.endsWith("/share")
+        ? (json({ url, expiresAt: 5 }, 201), true)
+        : false,
+    );
+    await g.seed();
+    failure(await g.run(["share", ID]), /Invalid service response/);
+  }
+});
+
 test("invalid origins, options, IDs and retention fail before network activity", async (t) => {
   const f = await fixture(t);
   await f.seed();
@@ -384,7 +465,9 @@ test("invalid origins, options, IDs and retention fail before network activity",
     ["login", "--server", "https://example.com?secret=value"],
     ["login", "--server", "http://2130706433", "--allow-http"],
     ["delete", `${f.origin}/api/files/${ID}`],
-    ["download", ID],
+    ["download", ID, "--output", ""],
+    ["share", "not-a-uuid"],
+    ["unshare"],
     ["upload", "x", "--expires", "0h"],
     ["upload", "x", "--expires", "1.5h"],
     ["upload", "x", "--expires", "31d"],

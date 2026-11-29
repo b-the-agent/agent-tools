@@ -6,7 +6,9 @@ import { checkDirectory, removeOwned, sameFile } from "./state.js";
 import {
   fileMetadata,
   FilesError,
+  localName,
   MAX_SIZE,
+  publicUrl,
   requireValue,
 } from "./validation.js";
 
@@ -36,7 +38,7 @@ async function unchangedUpload(handle, path, original) {
   );
 }
 
-export async function upload(client, path, expires, signal) {
+export async function upload(client, path, expires, share, signal) {
   const handle = await open(
     path,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -101,6 +103,7 @@ export async function upload(client, path, expires, signal) {
         "x-file-name": encodeURIComponent(name),
         "x-file-sha256": sha256,
         "x-file-retention-seconds": String(expires),
+        ...(share ? { "x-file-public": "1" } : {}),
       },
     });
     requireValue(
@@ -113,7 +116,18 @@ export async function upload(client, path, expires, signal) {
       file.sha256 === sha256 && file.size === original.size,
       "Upload response does not match the sent file.",
     );
-    return { file };
+    if (!share) return { file };
+    requireValue(
+      response?.url !== undefined,
+      `Uploaded ${file.id}, but the service returned no public link; it may not support sharing.`,
+    );
+    try {
+      return { file, url: publicUrl(response.url, client.server) };
+    } catch {
+      throw new FilesError(
+        `Uploaded ${file.id}, but its public link was invalid; run files unshare ${file.id}.`,
+      );
+    }
   } finally {
     await handle.close();
   }
@@ -133,17 +147,19 @@ async function writeAll(handle, chunk) {
 }
 
 export async function download(client, id, destination, signal) {
-  const output = resolve(destination);
+  const metadata = await client.request(`/api/files/${id}`);
+  const file = fileMetadata(metadata?.file, id);
+  const output = resolve(destination ?? localName(file.name, file.id));
   const parent = dirname(output);
   const parentIdentity = await checkDirectory(parent);
   try {
     await lstat(output);
-    throw new FilesError("Output already exists; refusing to overwrite it.");
+    throw new FilesError(
+      `Output ${destination === undefined ? `${basename(output)} ` : ""}already exists; refusing to overwrite it.`,
+    );
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  const metadata = await client.request(`/api/files/${id}`);
-  const file = fileMetadata(metadata?.file, id);
   const temporary = join(parent, `.files-download-${randomUUID()}.tmp`);
   const handle = await open(temporary, "wx", 0o600);
   const identity = await handle.stat();

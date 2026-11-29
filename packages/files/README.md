@@ -28,7 +28,11 @@ files status
 files upload ./report.pdf --expires 24h
 files list
 files list --cursor 'cursor-from-previous-response'
+files download 1b5b1b96-9572-4fb4-af3a-b08fae1c81c7   # saves ./report.pdf
 files download 1b5b1b96-9572-4fb4-af3a-b08fae1c81c7 --output ./received.pdf
+files upload ./report.pdf --public   # also prints a public link
+files share 1b5b1b96-9572-4fb4-af3a-b08fae1c81c7
+files unshare 1b5b1b96-9572-4fb4-af3a-b08fae1c81c7
 files delete 1b5b1b96-9572-4fb4-af3a-b08fae1c81c7
 files logout
 ```
@@ -38,14 +42,27 @@ files logout
 - `status` emits `{ "authenticated": false }` without saved or environment
   credentials, otherwise queries the service. It never prints the raw session response.
 - Upload/download emit `{ "file": { ...metadata } }`; download also includes the
-  absolute `output` path. File timestamps are epoch milliseconds.
+  absolute `output` path. File timestamps are epoch milliseconds. Metadata carries
+  the uploaded file's original basename as `name`, and `public` (on servers
+  supporting links) says whether any public link is active.
 - List returns one page as `{ "files": [...], "nextCursor": "..." | null }`.
   It does not automatically fetch subsequent pages.
 - Expiry accepts integer seconds or the suffixes `s`, `m`, `h`, `d`: for example
   `60`, `90s`, `30m`, `24h`, `7d`. The range is 60 seconds to 30 days inclusive;
   default is 24 hours. The v1 maximum file size is **50 MiB**, also server-enforced.
-- File identifiers must be UUIDs, not URLs. Download always requires an explicit
-  output path and never uses a remote filename as a local path.
+- File identifiers must be UUIDs, not URLs. Without `--output`, download saves
+  into the current directory under the remote name made safe: path separators
+  become `_`, control and bidirectional characters are removed, leading dots
+  and dashes become `_` (so `.git`, `..` or `-rf` cannot appear), and names are capped at 255
+  bytes. An empty result becomes `file-<id>`. Existing files are never
+  overwritten in either mode; the command fails instead.
+- `upload --public` and `share ID` emit a public link (`{ "url": ... }`) that
+  anyone can download without credentials in a browser, or with `curl -fOJ <url>`
+  (curl saves an ASCII-safe form of the name; browsers keep the full name).
+  Links are 256-bit capabilities: treat them like passwords. They stop working
+  when the file expires or is deleted, or after `unshare ID`, which revokes every
+  link for that file. Each `share` creates an additional link; the service stores
+  only link hashes, so a lost link cannot be shown again, only replaced.
 - Exit codes: 0 for success, 1 for errors, 130 for SIGINT, 143 for SIGTERM.
   Commands report errors without printing remote error bodies or native exception
   messages containing user paths. JSON escapes terminal controls.
@@ -169,13 +186,17 @@ The CLI uses client ID `agent-tools-files` with the device authorization grant:
   `{ "success": true }`, or HTTP 204.
 - File routes are `POST /api/files` (raw upload, HTTP 201), `GET /api/files`,
   `GET /api/files/:id`, `GET /api/files/:id/content`, and `DELETE /api/files/:id`.
+  `POST /api/files/:id/share` (HTTP 201, `{ "url", "expiresAt" }`) and
+  `DELETE /api/files/:id/share` (`{ "unshared": true }`) manage public links;
+  upload accepts `x-file-public: 1` and then also returns `url`. The CLI accepts
+  only links on the service origin of the form `/d/<43-char token>/<name>`.
   Content responses need `Content-Length` and `x-file-sha256`; compressed response
   bodies are rejected. Metadata includes `id`, `name`, `size`, `sha256`,
   `createdAt`, and `expiresAt`.
 
 Every request sends `Origin` for the chosen service. Authenticated requests send
-Bearer authorization only to locally constructed routes on that origin. There
-are no third-party/presigned download URLs. JSON response bodies are capped at
+Bearer authorization only to locally constructed routes on that origin. Public
+links are printed, never requested, by the CLI; there are no third-party URLs. JSON response bodies are capped at
 1 MiB; lists are explicitly paginated.
 
 ## Verification

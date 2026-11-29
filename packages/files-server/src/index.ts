@@ -1,12 +1,26 @@
 import { fileOwner } from "./auth";
 import { authRoute, devicesRoute } from "./auth-routes";
-import { deleteFile, listFiles, readFile, sweep, UUID, upload } from "./files";
+import {
+  deleteFile,
+  listFiles,
+  publicFile,
+  readFile,
+  shareFile,
+  sweep,
+  UUID,
+  unshareFile,
+  upload,
+} from "./files";
 import { configured, problem, secured } from "./security";
 
 async function route(request: Request, env: Env) {
   configured(env);
   const url = new URL(request.url);
   if (url.origin !== env.PUBLIC_ORIGIN) return problem(421, "Unexpected host");
+  // Public links are opened from other sites (chat, email), so they skip the
+  // cross-origin checks below; they never read cookies or bearer tokens.
+  const link = /^\/d\/([^/]+)(?:\/[^/]*)?$/.exec(url.pathname);
+  if (link && request.method === "GET") return publicFile(env, link[1]);
   const origin = request.headers.get("origin");
   if (
     (origin && origin !== env.PUBLIC_ORIGIN) ||
@@ -41,12 +55,18 @@ async function route(request: Request, env: Env) {
       if (request.method === "GET")
         return listFiles(env, owner, url.searchParams.get("cursor"));
     }
-    const match = /^\/api\/files\/([^/]+)(\/content)?$/.exec(url.pathname);
+    const match = /^\/api\/files\/([^/]+)(?:\/(content|share))?$/.exec(
+      url.pathname,
+    );
     if (match && UUID.test(match[1])) {
-      if (request.method === "GET")
-        return readFile(env, owner, match[1], !!match[2]);
-      if (request.method === "DELETE" && !match[2])
-        return deleteFile(env, owner, match[1]);
+      const [, id, part] = match;
+      if (part === "share") {
+        if (request.method === "POST") return shareFile(env, owner, id);
+        if (request.method === "DELETE") return unshareFile(env, owner, id);
+      } else if (request.method === "GET")
+        return readFile(env, owner, id, part === "content");
+      else if (request.method === "DELETE" && !part)
+        return deleteFile(env, owner, id);
     }
     return problem(404, "Not found");
   }

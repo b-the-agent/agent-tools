@@ -3,7 +3,8 @@
 Private file transfers for the [files CLI](../files/README.md). A Cloudflare Worker
 handles Better Auth email/password sign-in, device approval, and authenticated
 streaming transfers. R2 stores bytes; D1 stores auth and file metadata. There is
-no public bucket, anonymous upload link or GitHub login. An optional machine
+no public bucket, anonymous upload link or GitHub login. Owners can opt in to
+unguessable public download links per file. An optional machine
 credential supports unattended agents separately from browser/device sessions.
 
 This replaces the removed `uploads` package. It is a new service, not a migration
@@ -116,6 +117,12 @@ The build is a local dry run. For deployment, work in `packages/files-server`:
    sign-in, CLI approval, a disposable upload/download, and session revocation
    over the actual HTTPS origin before relying on the service.
 
+**Upgrading an existing deployment:** apply new migrations with the same
+`migrations apply` command _before_ deploying the new Worker. Migrations are
+additive (`0003_shares.sql` only creates the `share` table), so the running
+Worker keeps working in between; the new Worker fails file requests until the
+table exists.
+
 ### Provisioning the owner
 
 Use the same email as `ALLOWED_EMAIL`. The command asks for the password without
@@ -156,6 +163,18 @@ operator database action, not a public endpoint provided by this version.
   an allowlisted bearer session or the configured machine credential; browser cookies alone cannot call it. Downloads
   are private attachments with no-store headers. The CLI verifies hashes and
   never overwrites an existing destination. See its README for local protections.
+- Public links are opt-in per file (`x-file-public: 1` on upload, or
+  `POST /api/files/:id/share`) and served at `GET /d/<token>/<name>` without
+  credentials, including from cross-site navigations. The token is 32 random
+  bytes; D1 stores only its SHA-256 in the `share` table. A link works only
+  while its file is ready and unexpired, so it ends at file expiry or deletion;
+  `DELETE /api/files/:id/share` revokes all links for a file. The trailing name
+  only helps `curl -O` and browsers choose a filename. Responses are
+  `application/octet-stream` attachments with `nosniff`, `no-store`,
+  `no-referrer`, `X-Frame-Options: DENY` and the restrictive CSP used for all
+  responses, never inline previews. Anyone
+  holding a link can download the file until then, and download traffic is not
+  rate limited by this service; configure provider abuse limits.
 - Production requires TLS. R2 remains private. **This is not end-to-end
   encryption**: the service operator/provider can read contents and metadata.
   Treat filenames/content as untrusted data; never execute them automatically.
@@ -168,7 +187,7 @@ operator database action, not a public endpoint provided by this version.
   scripts, analytics, CORS or inline file preview is enabled. Request errors log
   only static event names. Audit any account-wide logging separately.
 - Better Auth uses D1-backed authentication rate limiting. There is no aggregate
-  storage quota, virus scanner, MFA, resumable/multipart upload, public sharing,
+  storage quota, virus scanner, MFA, resumable/multipart upload,
   webhook, MCP endpoint or automatic OS credential-store integration. Configure
   provider abuse limits and cost alerts. A malicious authorized agent can read
   or delete the owner's files and consume storage.

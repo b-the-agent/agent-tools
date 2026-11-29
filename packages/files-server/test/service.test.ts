@@ -3,6 +3,7 @@ import { hashPassword } from "better-auth/crypto";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import authSchema from "../migrations/0001_auth.sql?raw";
 import fileSchema from "../migrations/0002_files.sql?raw";
+import shareSchema from "../migrations/0003_shares.sql?raw";
 import worker from "../src/index";
 
 const origin = "https://files.example.com";
@@ -12,7 +13,7 @@ const machineToken = `files_machine_${"a".repeat(43)}`;
 let passwordHash: string;
 
 beforeAll(async () => {
-  for (const schema of [authSchema, fileSchema]) {
+  for (const schema of [authSchema, fileSchema, shareSchema]) {
     for (const sql of schema.split(";").filter((value) => value.trim()))
       await env.DB.prepare(sql).run();
   }
@@ -21,6 +22,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   for (const table of [
+    "share",
     "file",
     "session",
     "account",
@@ -567,4 +569,111 @@ it("denies expired files at the boundary and refuses cross-origin mutations", as
   expect(
     (await exports.default.fetch("https://evil.example.org/healthz")).status,
   ).toBe(421);
+});
+
+it("public links download without credentials until unshared, deleted or expired", async () => {
+  const token = await authorize(await login());
+  const headers = { authorization: `Bearer ${token}` };
+  const open = (url: string) =>
+    exports.default.fetch(url, {
+      headers: {
+        "sec-fetch-site": "cross-site",
+        origin: "https://chat.example",
+      },
+    });
+  const created = await upload(token, {
+    "x-file-name": encodeURIComponent("report (final).txt"),
+    "x-file-public": "1",
+    "x-file-retention-seconds": "60",
+  });
+  expect(created.status).toBe(201);
+  const { file, url } = await created.json<{
+    file: { id: string; expiresAt: number; public: boolean };
+    url: string;
+  }>();
+  expect(file.public).toBe(true);
+  expect(url).toMatch(
+    /^https:\/\/files\.example\.com\/d\/[A-Za-z0-9_-]{43}\/report%20\(final\)\.txt$/,
+  );
+  const response = await open(url);
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-disposition")).toBe(
+    `attachment; filename="report__final_.txt"; filename*=UTF-8''report%20%28final%29.txt`,
+  );
+  expect(response.headers.get("content-type")).toBe("application/octet-stream");
+  expect(await response.text()).toBe("hello world\n");
+  // The trailing name is cosmetic; only the token selects the file.
+  expect((await open(url.replace(/[^/]+$/, "other.bin"))).status).toBe(200);
+  expect((await open(url.replace(/\/d\/./, "/d/A"))).status).toBe(404);
+
+  const listed = await (await call("/api/files", undefined, headers)).json<{
+    files: { public: boolean }[];
+  }>();
+  expect(listed.files.map((item) => item.public)).toEqual([true]);
+  const second = await call(`/api/files/${file.id}/share`, {}, headers);
+  expect(second.status).toBe(201);
+  const extra = await second.json<{ url: string; expiresAt: number }>();
+  expect(extra.expiresAt).toBe(file.expiresAt);
+  expect(extra.url).not.toBe(url);
+  expect((await open(url)).status).toBe(200);
+
+  const otherToken = `files_machine_${"a".repeat(43)}`;
+  const foreign = await worker.fetch(
+    new Request(`${origin}/api/files/${file.id}/share`, {
+      method: "POST",
+      headers: { origin, authorization: `Bearer ${otherToken}` },
+    }),
+    {
+      ...env,
+      MACHINE_TOKEN_USER_ID: "other",
+      ALLOWED_EMAIL: "other@example.net",
+    },
+  );
+  expect(foreign.status).toBe(404);
+
+  const unshared = await exports.default.fetch(
+    `${origin}/api/files/${file.id}/share`,
+    { method: "DELETE", headers: { ...headers, origin } },
+  );
+  expect(await unshared.json()).toEqual({ unshared: true });
+  expect((await open(url)).status).toBe(404);
+  expect((await open(extra.url)).status).toBe(404);
+  expect((await call(`/api/files/${file.id}`, undefined, headers)).status).toBe(
+    200,
+  );
+
+  const again = await (
+    await call(`/api/files/${file.id}/share`, {}, headers)
+  ).json<{ url: string }>();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(file.expiresAt - 1);
+  expect((await open(again.url)).status).toBe(200);
+  vi.setSystemTime(file.expiresAt);
+  expect((await open(again.url)).status).toBe(404);
+  vi.setSystemTime(file.expiresAt + 900001);
+  await worker.scheduled({} as ScheduledController, env);
+  expect(
+    await env.DB.prepare("SELECT COUNT(*) AS n FROM share").first("n"),
+  ).toBe(0);
+  vi.useRealTimers();
+
+  const kept = await (await upload(token, { "x-file-public": "1" })).json<{
+    file: { id: string };
+    url: string;
+  }>();
+  expect((await upload(token, { "x-file-public": "yes" })).status).toBe(400);
+  const dots = await (
+    await upload(token, { "x-file-name": "..", "x-file-public": "1" })
+  ).json<{ url: string }>();
+  expect(dots.url).toMatch(/\/d\/[A-Za-z0-9_-]{43}\/file$/);
+  const hidden = await open(dots.url);
+  expect(hidden.status).toBe(200);
+  expect(hidden.headers.get("content-disposition")).toMatch(
+    /^attachment; filename="_\."; /,
+  );
+  await exports.default.fetch(`${origin}/api/files/${kept.file.id}`, {
+    method: "DELETE",
+    headers: { ...headers, origin },
+  });
+  expect((await open(kept.url)).status).toBe(404);
 });
