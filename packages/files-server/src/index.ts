@@ -1,0 +1,79 @@
+import { fileOwner } from "./auth";
+import { authRoute, devicesRoute } from "./auth-routes";
+import { deleteFile, listFiles, readFile, sweep, UUID, upload } from "./files";
+import { configured, problem, secured } from "./security";
+
+async function route(request: Request, env: Env) {
+  configured(env);
+  const url = new URL(request.url);
+  if (url.origin !== env.PUBLIC_ORIGIN) return problem(421, "Unexpected host");
+  const origin = request.headers.get("origin");
+  if (
+    (origin && origin !== env.PUBLIC_ORIGIN) ||
+    request.headers.get("sec-fetch-site") === "cross-site"
+  )
+    return problem(403, "Cross-origin request denied");
+  if (
+    request.headers.has("cookie") &&
+    !["GET", "HEAD"].includes(request.method) &&
+    origin !== env.PUBLIC_ORIGIN
+  )
+    return problem(403, "Origin required");
+  if (url.pathname === "/healthz" && request.method === "GET")
+    return Response.json({ ok: true });
+  if (url.pathname.startsWith("/api/auth/"))
+    return authRoute(request, env, url.pathname.slice(9));
+  const devices = /^\/api\/devices(?:\/([A-Za-z0-9-]{1,128}))?$/.exec(
+    url.pathname,
+  );
+  if (devices) return devicesRoute(request, env, devices[1]);
+  if (
+    (url.pathname === "/api/status" && request.method === "GET") ||
+    url.pathname === "/api/files" ||
+    url.pathname.startsWith("/api/files/")
+  ) {
+    const owner = await fileOwner(request, env);
+    if (!owner) return problem(401, "Sign in required");
+    if (url.pathname === "/api/status")
+      return Response.json({ authenticated: true });
+    if (url.pathname === "/api/files") {
+      if (request.method === "POST") return upload(request, env, owner);
+      if (request.method === "GET")
+        return listFiles(env, owner, url.searchParams.get("cursor"));
+    }
+    const match = /^\/api\/files\/([^/]+)(\/content)?$/.exec(url.pathname);
+    if (match && UUID.test(match[1])) {
+      if (request.method === "GET")
+        return readFile(env, owner, match[1], !!match[2]);
+      if (request.method === "DELETE" && !match[2])
+        return deleteFile(env, owner, match[1]);
+    }
+    return problem(404, "Not found");
+  }
+  if (request.method === "GET") {
+    if (["/", "/device"].includes(url.pathname))
+      return env.ASSETS.fetch(new Request(`${env.PUBLIC_ORIGIN}/`));
+    if (["/style.css", "/app.js"].includes(url.pathname))
+      return env.ASSETS.fetch(request);
+  }
+  return problem(404, "Not found");
+}
+
+export default {
+  async fetch(request: Request, env: Env) {
+    try {
+      return secured(await route(request, env));
+    } catch {
+      console.error(JSON.stringify({ event: "files_request_failed" }));
+      return secured(problem(500, "Request failed; retry later"));
+    }
+  },
+  async scheduled(_controller: ScheduledController, env: Env) {
+    try {
+      await sweep(env);
+    } catch {
+      console.error(JSON.stringify({ event: "files_cleanup_failed" }));
+      throw new Error("File cleanup failed");
+    }
+  },
+} satisfies ExportedHandler<Env>;

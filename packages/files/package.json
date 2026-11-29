@@ -1,0 +1,28 @@
+{
+  "name": "@agent-tools/files",
+  "version": "0.1.0",
+  "description": "Private, authenticated file transfers through a separately deployed files service",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "bin": {
+    "files": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "format": "prettier --write .",
+    "check": "prettier --check . && eslint .",
+    "test": "node --test test/*.test.js",
+    "build": "node build.js"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "eslint": "^9.39.1",
+    "globals": "^16.5.0",
+    "prettier": "^3.7.4"
+  }
+}

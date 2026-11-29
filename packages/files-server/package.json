@@ -1,0 +1,32 @@
+{
+  "name": "@agent-tools/files-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Private R2 file transfers with Better Auth device login",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "format": "biome format --write .",
+    "check": "biome check . && wrangler types --check && tsc --noEmit",
+    "test": "vitest run && node --test test/*.test.mjs",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "types": "wrangler types",
+    "owner": "node scripts/owner.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "better-auth": "1.7.6"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.14",
+    "@cloudflare/vitest-plugin": "1.3.0",
+    "@cloudflare/workers-types": "5.20260928.1",
+    "@types/node": "24.19.0",
+    "typescript": "7.0.2",
+    "vitest": "4.1.11",
+    "wrangler": "4.142.0"
+  }
+}

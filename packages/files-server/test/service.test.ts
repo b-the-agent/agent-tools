@@ -1,0 +1,570 @@
+import { env, exports } from "cloudflare:workers";
+import { hashPassword } from "better-auth/crypto";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import authSchema from "../migrations/0001_auth.sql?raw";
+import fileSchema from "../migrations/0002_files.sql?raw";
+import worker from "../src/index";
+
+const origin = "https://files.example.com";
+const password = "disposable-fixture-password";
+const client_id = "agent-tools-files";
+const machineToken = `files_machine_${"a".repeat(43)}`;
+let passwordHash: string;
+
+beforeAll(async () => {
+  for (const schema of [authSchema, fileSchema]) {
+    for (const sql of schema.split(";").filter((value) => value.trim()))
+      await env.DB.prepare(sql).run();
+  }
+  passwordHash = await hashPassword(password);
+});
+
+beforeEach(async () => {
+  for (const table of [
+    "file",
+    "session",
+    "account",
+    "user",
+    "deviceCode",
+    "rateLimit",
+    "verification",
+    "maintenance",
+  ]) {
+    await env.DB.prepare(`DELETE FROM "${table}"`).run();
+  }
+  const objects = await env.FILES.list();
+  if (objects.objects.length)
+    await env.FILES.delete(objects.objects.map((o) => o.key));
+  const now = new Date().toISOString();
+  for (const [id, email] of [
+    ["owner", "owner@example.com"],
+    ["other", "other@example.net"],
+  ]) {
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt) VALUES(?,?,?,0,?,?)",
+      ).bind(id, id, email, now, now),
+      env.DB.prepare(
+        "INSERT INTO account(id,accountId,providerId,userId,password,createdAt,updatedAt) VALUES(?,?,'credential',?,?,?,?)",
+      ).bind(id, id, id, passwordHash, now, now),
+    ]);
+  }
+  vi.stubGlobal("fetch", () => {
+    throw new Error("External network forbidden");
+  });
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+function call(
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+) {
+  return exports.default.fetch(`${origin}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {
+      origin,
+      "content-type": "application/json",
+      "cf-connecting-ip": "192.0.2.10",
+      ...headers,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+async function login() {
+  const result = await call("/api/auth/sign-in/email", {
+    email: "owner@example.com",
+    password,
+  });
+  expect(result.status).toBe(200);
+  expect(result.headers.get("set-cookie")).toContain("HttpOnly");
+  return result.headers
+    .getSetCookie()
+    .map((v) => v.split(";")[0])
+    .join("; ");
+}
+async function device() {
+  const result = await call("/api/auth/device/code", { client_id });
+  expect(result.status).toBe(200);
+  return result.json<{
+    device_code: string;
+    user_code: string;
+    verification_uri: string;
+  }>();
+}
+function poll(device_code: string) {
+  return call("/api/auth/device/token", {
+    client_id,
+    device_code,
+    grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+  });
+}
+async function authorize(cookie: string) {
+  const code = await device();
+  expect(code.verification_uri).toBe(`${origin}/device`);
+  expect(
+    (
+      await call(`/api/auth/device?user_code=${code.user_code}`, undefined, {
+        cookie,
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await call(
+        "/api/auth/device/approve",
+        { userCode: code.user_code },
+        { cookie },
+      )
+    ).status,
+  ).toBe(200);
+  const result = await poll(code.device_code);
+  expect(result.status).toBe(200);
+  return (await result.json<{ access_token: string }>()).access_token;
+}
+const sha256 =
+  "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447";
+function upload(token: string, headers = {}, body = "hello world\n") {
+  return exports.default.fetch(`${origin}/api/files`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-length": String(body.length),
+      "x-file-name": "notes.txt",
+      "x-file-sha256": sha256,
+      ...headers,
+    },
+    body,
+  });
+}
+
+it("requires authentication before listing stored files", async () => {
+  const response = await exports.default.fetch(`${origin}/api/files`);
+  expect(response.status).toBe(401);
+});
+
+it("disables public registration and denies non-allowlisted credentials", async () => {
+  expect(
+    (
+      await exports.default.fetch(`${origin}/api/auth/sign-in/email`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "owner@example.com", password }),
+      })
+    ).status,
+  ).toBe(403);
+  expect(
+    (
+      await call("/api/auth/sign-up/email", {
+        email: "owner@example.com",
+        password,
+        name: "Intruder",
+      })
+    ).status,
+  ).toBe(404);
+  expect(
+    (
+      await call("/api/auth/sign-in/email", {
+        email: "other@example.net",
+        password,
+      })
+    ).status,
+  ).toBe(401);
+  expect(
+    (
+      await call("/api/auth/sign-in/email", {
+        email: "owner@example.com",
+        password: "wrong password",
+      })
+    ).status,
+  ).toBe(401);
+  expect(
+    (await call("/api/auth/device/code", { client_id: "unknown-client" }))
+      .status,
+  ).toBe(400);
+  await login();
+});
+
+it("rejects a persisted session belonging to a non-allowlisted user", async () => {
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    "INSERT INTO session(id,expiresAt,token,createdAt,updatedAt,userId) VALUES('other-session',?,'other-session-token',?,?,'other')",
+  )
+    .bind(new Date(Date.now() + 86400000).toISOString(), now, now)
+    .run();
+  const headers = { authorization: "Bearer other-session-token" };
+  expect((await call("/api/files", undefined, headers)).status).toBe(401);
+  expect(
+    await (await call("/api/auth/get-session", undefined, headers)).json(),
+  ).toBeNull();
+});
+
+it("requires browser approval, exchanges a device code once, and revokes its session", async () => {
+  const cookie = await login();
+  const code = await device();
+  expect((await poll(code.device_code)).status).toBe(400);
+  expect(
+    (await call("/api/auth/device/approve", { userCode: code.user_code }))
+      .status,
+  ).toBe(401);
+  const token = await authorize(cookie);
+  const listed = await call("/api/files", undefined, {
+    authorization: `Bearer ${token}`,
+  });
+  expect(listed.status).toBe(200);
+  expect(await listed.json()).toEqual({ files: [], nextCursor: null });
+  expect((await call("/api/files", undefined, { cookie })).status).toBe(401);
+  const sessions = await call("/api/devices", undefined, { cookie });
+  const text = await sessions.text();
+  expect(text).not.toContain(token);
+  const session = JSON.parse(text).devices.find(
+    (s: { current: boolean }) => !s.current,
+  );
+  expect(session).toBeDefined();
+  expect(
+    (
+      await exports.default.fetch(`${origin}/api/devices/${session.id}`, {
+        method: "DELETE",
+        headers: { origin, cookie },
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (await call("/api/files", undefined, { authorization: `Bearer ${token}` }))
+      .status,
+  ).toBe(401);
+});
+
+it("enforces deny and expiry, with a first-decision-wins approval transition", async () => {
+  const cookie = await login();
+  const code = await device();
+  await call(`/api/auth/device?user_code=${code.user_code}`, undefined, {
+    cookie,
+  });
+  const outcomes = await Promise.all([
+    call("/api/auth/device/deny", { userCode: code.user_code }, { cookie }),
+    call("/api/auth/device/approve", { userCode: code.user_code }, { cookie }),
+  ]);
+  expect(outcomes.map((r) => r.status).sort()).toEqual([200, 409]);
+  const tokenResponse = await poll(code.device_code);
+  expect(tokenResponse.status).toBe(outcomes[0].status === 200 ? 400 : 200);
+  expect((await poll(code.device_code)).status).not.toBe(200);
+  const expired = await device();
+  await env.DB.prepare("UPDATE deviceCode SET expiresAt=? WHERE deviceCode=?")
+    .bind(new Date(0).toISOString(), expired.device_code)
+    .run();
+  expect((await poll(expired.device_code)).status).toBe(400);
+});
+
+it.each(["session", "machine"])(
+  "round-trips verified bytes with %s authentication and deletes them",
+  async (kind) => {
+    const token =
+      kind === "machine" ? machineToken : await authorize(await login());
+    const safeName = `${"n".repeat(179)}🌙`;
+    const result = await upload(token, {
+      "x-file-name": encodeURIComponent(`../../${safeName}\r\n.txt`),
+    });
+    expect(result.status).toBe(201);
+    const { file } = await result.json<{
+      file: { id: string; name: string; sha256: string; size: number };
+    }>();
+    expect(file).toMatchObject({ name: safeName, sha256, size: 12 });
+    const headers = { authorization: `Bearer ${token}` };
+    const read = await exports.default.fetch(
+      `${origin}/api/files/${file.id}/content`,
+      { headers },
+    );
+    expect(read.status).toBe(200);
+    expect(read.headers.get("content-disposition")).toContain("attachment;");
+    expect(read.headers.get("x-file-sha256")).toBe(sha256);
+    expect(new TextDecoder().decode(await read.arrayBuffer())).toBe(
+      "hello world\n",
+    );
+    expect(
+      (await exports.default.fetch(`${origin}/api/files/${file.id}/content`))
+        .status,
+    ).toBe(401);
+    expect(
+      (
+        await exports.default.fetch(`${origin}/api/files/${file.id}`, {
+          method: "DELETE",
+          headers,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await exports.default.fetch(`${origin}/api/files/${file.id}/content`, {
+          headers,
+        })
+      ).status,
+    ).toBe(404);
+    expect((await env.FILES.list({ prefix: "files/" })).objects).toHaveLength(
+      0,
+    );
+  },
+);
+
+it("machine authentication fails closed after revocation, rotation, or owner changes", async () => {
+  const headers = { authorization: `Bearer ${machineToken}` };
+  const request = () => new Request(`${origin}/api/status`, { headers });
+  const sessionToken = await authorize(await login());
+  expect(await (await worker.fetch(request(), env)).json()).toEqual({
+    authenticated: true,
+  });
+  const changes = [
+    { MACHINE_TOKEN_SHA256: undefined },
+    { MACHINE_TOKEN_SHA256: "" },
+    { MACHINE_TOKEN_SHA256: "0".repeat(64) },
+    { MACHINE_TOKEN_SHA256: "invalid" },
+    { MACHINE_TOKEN_USER_ID: undefined },
+    { MACHINE_TOKEN_USER_ID: "" },
+    { MACHINE_TOKEN_USER_ID: "missing" },
+    { MACHINE_TOKEN_USER_ID: "other" },
+    { ALLOWED_EMAIL: "other@example.net" },
+  ];
+  for (const change of changes) {
+    expect((await worker.fetch(request(), { ...env, ...change })).status).toBe(
+      401,
+    );
+    expect(
+      (
+        await worker.fetch(new Request(`${origin}/api/files`, { headers }), {
+          ...env,
+          ...change,
+        })
+      ).status,
+    ).toBe(401);
+    if (!("ALLOWED_EMAIL" in change))
+      expect(
+        (
+          await worker.fetch(
+            new Request(`${origin}/api/status`, {
+              headers: { authorization: `Bearer ${sessionToken}` },
+            }),
+            { ...env, ...change },
+          )
+        ).status,
+      ).toBe(200);
+  }
+  for (const credential of [
+    machineToken.slice(0, -1),
+    `${machineToken}a`,
+    `files_machine_${"b".repeat(43)}`,
+    "6ec8ca19c404580f3d691cbb9503766e92021180bb8a5051a72c4ef976721abe",
+  ]) {
+    expect(
+      (
+        await call("/api/status", undefined, {
+          authorization: `Bearer ${credential}`,
+        })
+      ).status,
+    ).toBe(401);
+  }
+  expect((await call(`/api/status?token=${machineToken}`)).status).toBe(401);
+  const rotatedToken = `files_machine_${"b".repeat(43)}`;
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(rotatedToken),
+  );
+  const rotatedEnv = {
+    ...env,
+    MACHINE_TOKEN_SHA256: Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join(""),
+  };
+  expect((await worker.fetch(request(), rotatedEnv)).status).toBe(401);
+  expect(
+    (
+      await worker.fetch(
+        new Request(`${origin}/api/status`, {
+          headers: { authorization: `Bearer ${rotatedToken}` },
+        }),
+        rotatedEnv,
+      )
+    ).status,
+  ).toBe(200);
+  await env.DB.prepare("UPDATE user SET email=? WHERE id='owner'")
+    .bind("changed@example.com")
+    .run();
+  expect((await worker.fetch(request(), env)).status).toBe(401);
+  await env.DB.prepare("DELETE FROM user WHERE id='owner'").run();
+  expect((await worker.fetch(request(), env)).status).toBe(401);
+  await env.DB.prepare("UPDATE user SET email=? WHERE id='other'")
+    .bind("owner@example.com")
+    .run();
+  expect((await worker.fetch(request(), env)).status).toBe(401);
+});
+
+it("machine access cannot list, read or delete another owner's files", async () => {
+  const { file } = await (await upload(machineToken)).json<{
+    file: { id: string };
+  }>();
+  await env.DB.prepare("UPDATE file SET ownerId='other' WHERE id=?")
+    .bind(file.id)
+    .run();
+  const headers = { authorization: `Bearer ${machineToken}` };
+  expect(await (await call("/api/files", undefined, headers)).json()).toEqual({
+    files: [],
+    nextCursor: null,
+  });
+  for (const suffix of ["", "/content"])
+    expect(
+      (await call(`/api/files/${file.id}${suffix}`, undefined, headers)).status,
+    ).toBe(404);
+  await exports.default.fetch(`${origin}/api/files/${file.id}`, {
+    method: "DELETE",
+    headers,
+  });
+  const otherOwner = await worker.fetch(
+    new Request(`${origin}/api/files/${file.id}/content`, { headers }),
+    {
+      ...env,
+      MACHINE_TOKEN_USER_ID: "other",
+      ALLOWED_EMAIL: "other@example.net",
+    },
+  );
+  expect(otherOwner.status).toBe(200);
+  expect(await otherOwner.text()).toBe("hello world\n");
+});
+
+it("machine credentials cannot approve devices, expose sessions, or inherit browser authority", async () => {
+  const cookie = await login();
+  const code = await device();
+  const headers = { authorization: `Bearer ${machineToken}`, cookie };
+  expect((await call("/api/devices", undefined, headers)).status).toBe(401);
+  expect(
+    (
+      await call(
+        "/api/auth/device/approve",
+        { userCode: code.user_code },
+        headers,
+      )
+    ).status,
+  ).toBe(401);
+  expect(
+    await (await call("/api/auth/get-session", undefined, headers)).json(),
+  ).toBeNull();
+  expect((await call("/api/status", undefined, { cookie })).status).toBe(401);
+  expect(
+    (
+      await call("/api/status", undefined, {
+        ...headers,
+        origin: "https://other.example.com",
+      })
+    ).status,
+  ).toBe(403);
+  const token = await authorize(cookie);
+  const sessionHeaders = { authorization: `Bearer ${token}` };
+  await call("/api/auth/sign-out", {}, headers);
+  expect((await call("/api/status", undefined, headers)).status).toBe(200);
+  const response = await worker.fetch(
+    new Request(`${origin}/api/status`, { headers: sessionHeaders }),
+    { ...env, MACHINE_TOKEN_SHA256: undefined },
+  );
+  expect(await response.json()).toEqual({ authenticated: true });
+  expect(
+    await (
+      await call("/api/auth/get-session", undefined, sessionHeaders)
+    ).json(),
+  ).not.toBeNull();
+});
+
+it("rejects checksum mismatches and oversized uploads without publishing files", async () => {
+  const token = await authorize(await login());
+  expect((await upload(token, { "content-length": "13" })).status).toBe(400);
+  expect(
+    (await upload(token, { "x-file-sha256": "0".repeat(64) })).status,
+  ).toBe(400);
+  expect(
+    (await upload(token, { "content-length": String(50 * 1024 * 1024 + 1) }))
+      .status,
+  ).toBe(413);
+  expect(
+    (await upload(token, { "x-file-retention-seconds": "59" })).status,
+  ).toBe(400);
+  expect(
+    await (
+      await call("/api/files", undefined, { authorization: `Bearer ${token}` })
+    ).json(),
+  ).toEqual({ files: [], nextCursor: null });
+});
+
+it("cleans expired bytes without deleting live or empty files", async () => {
+  const token = await authorize(await login());
+  const expired = await (
+    await upload(token, { "x-file-retention-seconds": "60" })
+  ).json<{ file: { id: string; expiresAt: number } }>();
+  const empty = await upload(
+    token,
+    {
+      "x-file-sha256":
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "x-file-retention-seconds": "3600",
+    },
+    "",
+  );
+  expect(empty.status).toBe(201);
+  const live = await empty.json<{ file: { id: string } }>();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(expired.file.expiresAt);
+  await worker.scheduled({} as ScheduledController, env);
+  const headers = { authorization: `Bearer ${token}` };
+  const content = await exports.default.fetch(
+    `${origin}/api/files/${live.file.id}/content`,
+    { headers },
+  );
+  expect(content.status).toBe(200);
+  expect((await content.arrayBuffer()).byteLength).toBe(0);
+  expect(await env.FILES.head(`files/${expired.file.id}`)).toBeNull();
+  expect(await env.FILES.head(`files/${live.file.id}`)).not.toBeNull();
+  expect(
+    (
+      await exports.default.fetch(
+        `${origin}/api/files/${expired.file.id}/content`,
+        { headers },
+      )
+    ).status,
+  ).toBe(404);
+  expect((await call("/api/auth/sign-out", {}, headers)).status).toBe(200);
+  expect((await call("/api/files", undefined, headers)).status).toBe(401);
+});
+
+it("denies expired files at the boundary and refuses cross-origin mutations", async () => {
+  const token = await authorize(await login());
+  const result = await upload(token, { "x-file-retention-seconds": "60" });
+  const { file } = await result.json<{
+    file: { id: string; expiresAt: number };
+  }>();
+  const headers = { authorization: `Bearer ${token}` };
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(file.expiresAt - 1);
+  expect(
+    (await exports.default.fetch(`${origin}/api/files/${file.id}`, { headers }))
+      .status,
+  ).toBe(200);
+  vi.setSystemTime(file.expiresAt);
+  expect(
+    (
+      await exports.default.fetch(`${origin}/api/files/${file.id}/content`, {
+        headers,
+      })
+    ).status,
+  ).toBe(404);
+  expect(
+    (
+      await call(
+        "/api/auth/sign-out",
+        {},
+        { ...headers, origin: "https://evil.example.org" },
+      )
+    ).status,
+  ).toBe(403);
+  expect(
+    (await exports.default.fetch("https://evil.example.org/healthz")).status,
+  ).toBe(421);
+});
