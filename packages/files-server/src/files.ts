@@ -1,4 +1,4 @@
-import { problem } from "./security";
+import { problem, smallBody } from "./security";
 
 export const UUID =
   /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -16,9 +16,9 @@ interface FileRecord {
 
 const shown = (file: FileRecord) => ({ ...file, public: !!file.public });
 
-function filename(value: string | null) {
+function filename(value: string | null, encoded = true) {
   const name =
-    decodeURIComponent(value ?? "file")
+    (encoded ? decodeURIComponent(value ?? "file") : (value ?? "file"))
       .split(/[\\/]/)
       .pop() ?? "file";
   return (
@@ -109,6 +109,221 @@ export async function upload(request: Request, env: Env, ownerId: string) {
   }
 }
 
+// Large files upload in fixed-size parts, each its own request, so no single
+// request approaches Cloudflare's body limit. R2 requires equal parts except the last.
+export const PART_SIZE = 64 * 1024 * 1024;
+const MAX_UPLOAD = 100 * 1024 * 1024 * 1024;
+const UPLOAD_WINDOW = 86400000;
+
+interface UploadRecord extends FileRecord {
+  uploadId: string;
+  partSize: number;
+  retention: number;
+  public: number;
+}
+
+const partCount = (upload: { size: number; partSize: number }) =>
+  Math.ceil(upload.size / upload.partSize);
+
+export async function createUpload(
+  request: Request,
+  env: Env,
+  ownerId: string,
+) {
+  let input: Record<string, unknown>;
+  try {
+    input = JSON.parse(await smallBody(request));
+  } catch {
+    return problem(400, "Expected a JSON body");
+  }
+  const { size, sha256, retentionSeconds = 86400, public: share } = input;
+  if (
+    !Number.isSafeInteger(size) ||
+    (size as number) < 1 ||
+    (size as number) > MAX_UPLOAD
+  )
+    return problem(413, "Size must be 1 byte to 100 GiB");
+  if (
+    typeof sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(sha256) ||
+    !Number.isSafeInteger(retentionSeconds) ||
+    (retentionSeconds as number) < 60 ||
+    (retentionSeconds as number) > 2592000 ||
+    (share !== undefined && typeof share !== "boolean")
+  )
+    return problem(400, "Invalid checksum, retention or public flag");
+  const id = crypto.randomUUID();
+  const token = randomToken();
+  const now = Date.now();
+  const expiresAt = now + UPLOAD_WINDOW;
+  const multipart = await env.FILES.createMultipartUpload(`files/${id}`, {
+    httpMetadata: { contentType: "application/octet-stream" },
+  });
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO file VALUES (?, ?, ?, ?, ?, 'uploading', ?, ?)",
+    ).bind(
+      id,
+      ownerId,
+      filename(typeof input.name === "string" ? input.name : null, false),
+      size,
+      sha256,
+      now,
+      expiresAt,
+    ),
+    env.DB.prepare("INSERT INTO upload VALUES (?, ?, ?, ?, ?, ?, NULL)").bind(
+      id,
+      await tokenHash(token),
+      multipart.uploadId,
+      PART_SIZE,
+      retentionSeconds,
+      share ? 1 : 0,
+    ),
+  ]);
+  return Response.json(
+    {
+      id,
+      uploadUrl: `${env.PUBLIC_ORIGIN}/u/${token}`,
+      partSize: PART_SIZE,
+      partCount: partCount({ size: size as number, partSize: PART_SIZE }),
+      expiresAt,
+    },
+    { status: 201 },
+  );
+}
+
+function findUpload(env: Env, hash: string) {
+  return env.DB.prepare(
+    `SELECT file.id, name, size, sha256, createdAt, expiresAt, uploadId, partSize, retention, upload.public FROM upload JOIN file ON file.id=upload.fileId WHERE tokenHash=? AND state='uploading' AND expiresAt>?`,
+  )
+    .bind(hash, Date.now())
+    .first<UploadRecord>();
+}
+
+export async function uploadPart(
+  request: Request,
+  env: Env,
+  token: string,
+  partText: string,
+) {
+  const upload = SHARE.test(token)
+    ? await findUpload(env, await tokenHash(token))
+    : null;
+  if (!upload) return problem(404, "Upload unavailable");
+  const part = Number(partText);
+  const parts = partCount(upload);
+  if (!/^\d+$/.test(partText) || part < 1 || part > parts)
+    return problem(400, `Part must be 1 to ${parts}`);
+  const length =
+    part < parts
+      ? upload.partSize
+      : upload.size - (parts - 1) * upload.partSize;
+  if (request.headers.get("content-length") !== String(length))
+    return problem(411, `Part ${part} must have Content-Length ${length}`);
+  const fixed = new FixedLengthStream(length);
+  const source = request.body ?? new Response("").body;
+  if (!source) return problem(400, "Missing body");
+  const writes = [
+    source.pipeTo(fixed.writable),
+    env.FILES.resumeMultipartUpload(
+      `files/${upload.id}`,
+      upload.uploadId,
+    ).uploadPart(part, fixed.readable),
+  ] as const;
+  const [, written] = await Promise.allSettled(writes);
+  if (written.status === "rejected")
+    return problem(400, `Part ${part} interrupted; upload it again`);
+  await env.DB.prepare(
+    "INSERT INTO uploadPart VALUES (?, ?, ?) ON CONFLICT(fileId, part) DO UPDATE SET etag=excluded.etag",
+  )
+    .bind(upload.id, part, written.value.etag)
+    .run();
+  return Response.json({ part, size: length });
+}
+
+export async function completeUpload(env: Env, token: string) {
+  const hash = SHARE.test(token) ? await tokenHash(token) : "";
+  const upload = hash ? await findUpload(env, hash) : null;
+  if (!upload) return problem(404, "Upload unavailable");
+  const key = `files/${upload.id}`;
+  const { results } = await env.DB.prepare(
+    "SELECT part, etag FROM uploadPart WHERE fileId=? ORDER BY part",
+  )
+    .bind(upload.id)
+    .all<{ part: number; etag: string }>();
+  const missing = Array.from(
+    { length: partCount(upload) },
+    (_, i) => i + 1,
+  ).filter((part) => results[part - 1]?.part !== part);
+  if (missing.length)
+    return problem(
+      409,
+      `Missing parts: ${missing.slice(0, 20).join(", ")}${missing.length > 20 ? ", …" : ""}`,
+    );
+  // A short lease keeps concurrent completions apart. The upload row stays until
+  // the file is published, so a completion that dies midway can be retried.
+  const now = Date.now();
+  const leased = await env.DB.prepare(
+    "UPDATE upload SET completingAt=? WHERE fileId=? AND (completingAt IS NULL OR completingAt<?) RETURNING fileId",
+  )
+    .bind(now, upload.id, now - 120000)
+    .first();
+  if (!leased) return problem(409, "Upload is already completing; retry soon");
+  // An earlier attempt may have assembled the object before failing.
+  let object: R2Object | null = await env.FILES.head(key);
+  if (!object) {
+    try {
+      object = await env.FILES.resumeMultipartUpload(
+        key,
+        upload.uploadId,
+      ).complete(results.map(({ part, etag }) => ({ partNumber: part, etag })));
+    } catch {
+      object = await env.FILES.head(key);
+    }
+  }
+  if (!object) {
+    await env.DB.prepare("UPDATE upload SET completingAt=NULL WHERE fileId=?")
+      .bind(upload.id)
+      .run();
+    return problem(
+      409,
+      "Storage refused the parts; re-upload the parts you retried, or all parts, then retry",
+    );
+  }
+  const completed = Date.now();
+  const share = upload.public ? await shareStatement(env, upload) : null;
+  const [published] = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE file SET state='ready', createdAt=?, expiresAt=? WHERE id=? AND state='uploading' AND expiresAt>? AND size=? RETURNING ${base}`,
+    ).bind(
+      completed,
+      completed + upload.retention * 1000,
+      upload.id,
+      completed,
+      object.size,
+    ),
+    env.DB.prepare("DELETE FROM uploadPart WHERE fileId=?").bind(upload.id),
+    env.DB.prepare("DELETE FROM upload WHERE fileId=?").bind(upload.id),
+    ...(share ? [share.statement] : []),
+  ]);
+  const file = (published.results as FileRecord[])[0];
+  if (!file) {
+    // Expired, deleted or the wrong size: never publish these bytes.
+    await env.DB.prepare(
+      "UPDATE file SET state='deleted', expiresAt=? WHERE id=?",
+    )
+      .bind(completed, upload.id)
+      .run();
+    await env.FILES.delete(key);
+    return problem(400, "Upload expired or size mismatch; start a new upload");
+  }
+  if (!share) return Response.json({ file: shown(file) }, { status: 201 });
+  return Response.json(
+    { file: { ...file, public: true }, url: share.url },
+    { status: 201 },
+  );
+}
+
 export async function listFiles(
   env: Env,
   ownerId: string,
@@ -196,19 +411,33 @@ async function tokenHash(token: string) {
 // A link is a 256-bit bearer capability; only its hash is stored, so a link
 // cannot be shown again, only replaced. The trailing name lets curl -O and
 // browsers pick a sensible filename; it is ignored when serving.
-async function createShare(env: Env, file: FileRecord) {
-  const token = btoa(
+function randomToken() {
+  return btoa(
     String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))),
   )
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/, "");
-  await env.DB.prepare("INSERT INTO share VALUES (?, ?, ?)")
-    .bind(await tokenHash(token), file.id, Date.now())
-    .run();
+}
+
+async function shareStatement(env: Env, file: Pick<FileRecord, "id" | "name">) {
+  const token = randomToken();
   // URL parsing would collapse a "." or ".." segment into the token path.
   const segment = /^\.{1,2}$/.test(file.name) ? "file" : file.name;
-  return `${env.PUBLIC_ORIGIN}/d/${token}/${encodeURIComponent(segment)}`;
+  return {
+    statement: env.DB.prepare("INSERT INTO share VALUES (?, ?, ?)").bind(
+      await tokenHash(token),
+      file.id,
+      Date.now(),
+    ),
+    url: `${env.PUBLIC_ORIGIN}/d/${token}/${encodeURIComponent(segment)}`,
+  };
+}
+
+async function createShare(env: Env, file: FileRecord) {
+  const share = await shareStatement(env, file);
+  await share.statement.run();
+  return share.url;
 }
 
 export async function shareFile(env: Env, ownerId: string, id: string) {
@@ -255,6 +484,16 @@ export async function sweep(env: Env) {
       .bind(id, now)
       .first();
     if (!expired) continue;
+    const upload = await env.DB.prepare(
+      "SELECT uploadId FROM upload WHERE fileId=?",
+    )
+      .bind(id)
+      .first<{ uploadId: string }>();
+    // An abandoned multipart upload holds its parts until aborted.
+    if (upload)
+      await env.FILES.resumeMultipartUpload(`files/${id}`, upload.uploadId)
+        .abort()
+        .catch(() => {});
     await env.FILES.delete(`files/${id}`);
     // Retain tombstones beyond the upload deadline; reconcile late R2 writes too.
     await env.DB.prepare(

@@ -119,7 +119,7 @@ The build is a local dry run. For deployment, work in `packages/files-server`:
 
 **Upgrading an existing deployment:** apply new migrations with the same
 `migrations apply` command _before_ deploying the new Worker. Migrations are
-additive (`0003_shares.sql` only creates the `share` table), so the running
+additive (`0003_shares.sql` and `0004_uploads.sql` only create tables), so the running
 Worker keeps working in between; the new Worker fails file requests until the
 table exists.
 
@@ -150,10 +150,22 @@ operator database action, not a public endpoint provided by this version.
 
 ## Transfers, expiry and security boundaries
 
-- Each file is at most **50 MiB**, including zero-byte files. Uploads require
+- A single-request upload is at most **50 MiB**, including zero-byte files. It requires
   an exact Content-Length and SHA-256; the Worker streams through a fixed-length
   pipe and R2 verifies the checksum. Metadata becomes downloadable only after
   successful verification. Failed/interrupted uploads are not published.
+- Larger files, up to **100 GiB**, upload in parts. `POST /api/uploads` with
+  JSON `{ name, size, sha256, retentionSeconds?, public? }` returns an
+  `uploadUrl`, `partSize` (64 MiB) and `partCount`. `PUT <uploadUrl>/<n>` each
+  part `n` (1-based, exact `Content-Length`, every part `partSize` bytes except
+  the last; parts may be retried or sent in parallel), then
+  `POST <uploadUrl>/complete` returns the file and, when `public` was set, its
+  public link. The upload URL is a 256-bit capability for that one pending
+  upload, usable without other credentials, so tools such as curl can send
+  parts; only its hash is stored. It stops working on completion or after
+  24 hours, when cleanup aborts the unfinished upload. The server checks every
+  part's length but does not re-hash the assembled file: the declared SHA-256
+  is served with downloads for clients to verify.
 - Retention is 60 seconds to 30 days, default **24 hours**, starting on successful
   completion. Access stops at expiry even if storage cleanup is delayed. A
   five-minute cron cleans expired objects and reconciles orphaned writes in
@@ -187,7 +199,7 @@ operator database action, not a public endpoint provided by this version.
   scripts, analytics, CORS or inline file preview is enabled. Request errors log
   only static event names. Audit any account-wide logging separately.
 - Better Auth uses D1-backed authentication rate limiting. There is no aggregate
-  storage quota, virus scanner, MFA, resumable/multipart upload,
+  storage quota, virus scanner, MFA,
   webhook, MCP endpoint or automatic OS credential-store integration. Configure
   provider abuse limits and cost alerts. A malicious authorized agent can read
   or delete the owner's files and consume storage.

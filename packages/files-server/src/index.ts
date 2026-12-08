@@ -1,6 +1,8 @@
 import { fileOwner } from "./auth";
 import { authRoute, devicesRoute } from "./auth-routes";
 import {
+  completeUpload,
+  createUpload,
   deleteFile,
   listFiles,
   publicFile,
@@ -10,6 +12,7 @@ import {
   UUID,
   unshareFile,
   upload,
+  uploadPart,
 } from "./files";
 import { configured, problem, secured } from "./security";
 
@@ -41,15 +44,28 @@ async function route(request: Request, env: Env) {
     url.pathname,
   );
   if (devices) return devicesRoute(request, env, devices[1]);
+  // Upload URLs are capabilities for one pending upload, so tools such as curl
+  // can send parts without holding an account credential.
+  const part = /^\/u\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+  if (part) {
+    if (part[2] === "complete" && request.method === "POST")
+      return completeUpload(env, part[1]);
+    if (request.method === "PUT")
+      return uploadPart(request, env, part[1], part[2]);
+    return problem(404, "Not found");
+  }
   if (
     (url.pathname === "/api/status" && request.method === "GET") ||
     url.pathname === "/api/files" ||
+    url.pathname === "/api/uploads" ||
     url.pathname.startsWith("/api/files/")
   ) {
     const owner = await fileOwner(request, env);
     if (!owner) return problem(401, "Sign in required");
     if (url.pathname === "/api/status")
       return Response.json({ authenticated: true });
+    if (url.pathname === "/api/uploads" && request.method === "POST")
+      return createUpload(request, env, owner);
     if (url.pathname === "/api/files") {
       if (request.method === "POST") return upload(request, env, owner);
       if (request.method === "GET")

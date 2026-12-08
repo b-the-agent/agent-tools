@@ -4,6 +4,8 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import authSchema from "../migrations/0001_auth.sql?raw";
 import fileSchema from "../migrations/0002_files.sql?raw";
 import shareSchema from "../migrations/0003_shares.sql?raw";
+import uploadSchema from "../migrations/0004_uploads.sql?raw";
+import { PART_SIZE } from "../src/files";
 import worker from "../src/index";
 
 const origin = "https://files.example.com";
@@ -13,7 +15,7 @@ const machineToken = `files_machine_${"a".repeat(43)}`;
 let passwordHash: string;
 
 beforeAll(async () => {
-  for (const schema of [authSchema, fileSchema, shareSchema]) {
+  for (const schema of [authSchema, fileSchema, shareSchema, uploadSchema]) {
     for (const sql of schema.split(";").filter((value) => value.trim()))
       await env.DB.prepare(sql).run();
   }
@@ -22,6 +24,8 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   for (const table of [
+    "uploadPart",
+    "upload",
     "share",
     "file",
     "session",
@@ -676,4 +680,125 @@ it("public links download without credentials until unshared, deleted or expired
     headers: { ...headers, origin },
   });
   expect((await open(kept.url)).status).toBe(404);
+});
+
+it("uploads large files in parts through a capability URL and publishes a public link", async () => {
+  const headers = { authorization: `Bearer ${machineToken}` };
+  const bytes = new Uint8Array(PART_SIZE + 5).map((_, i) => i % 251);
+  const digest = [
+    ...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+  ]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const start = (body: unknown, auth: Record<string, string> = headers) =>
+    call("/api/uploads", body, auth);
+  expect((await start({ size: bytes.length, sha256: digest }, {})).status).toBe(
+    401,
+  );
+  expect((await start({ size: bytes.length, sha256: "x" })).status).toBe(400);
+  expect((await start({ size: 0, sha256: digest })).status).toBe(413);
+
+  const created = await start({
+    name: "dir/big build.bin",
+    size: bytes.length,
+    sha256: digest,
+    public: true,
+  });
+  expect(created.status).toBe(201);
+  const upload = await created.json<{
+    id: string;
+    uploadUrl: string;
+    partSize: number;
+    partCount: number;
+  }>();
+  expect(upload).toMatchObject({ partSize: PART_SIZE, partCount: 2 });
+  expect(upload.uploadUrl).toMatch(
+    /^https:\/\/files\.example\.com\/u\/[A-Za-z0-9_-]{43}$/,
+  );
+  const put = (part: number | string, body: Uint8Array) =>
+    exports.default.fetch(`${upload.uploadUrl}/${part}`, {
+      method: "PUT",
+      headers: { "content-length": String(body.length) },
+      body,
+    });
+  const complete = (url = upload.uploadUrl) =>
+    exports.default.fetch(`${url}/complete`, { method: "POST" });
+
+  expect(await (await complete()).json()).toEqual({
+    error: "Missing parts: 1, 2",
+  });
+  expect((await put(2, bytes.subarray(0, 6))).status).toBe(411);
+  expect((await put(3, bytes.subarray(0, 5))).status).toBe(400);
+  expect((await put(2, bytes.subarray(PART_SIZE))).status).toBe(200);
+  expect((await complete()).status).toBe(409);
+  expect((await put(1, bytes.subarray(0, PART_SIZE))).status).toBe(200);
+  expect(
+    (
+      await complete(
+        upload.uploadUrl.replace(
+          /u\/(.)/,
+          (_, c) => `u/${c === "A" ? "B" : "A"}`,
+        ),
+      )
+    ).status,
+  ).toBe(404);
+
+  const done = await complete();
+  expect(done.status).toBe(201);
+  const { file, url } = await done.json<{
+    file: { id: string; name: string; size: number; public: boolean };
+    url: string;
+  }>();
+  expect(file).toMatchObject({
+    id: upload.id,
+    name: "big build.bin",
+    size: bytes.length,
+    public: true,
+  });
+  const download = await exports.default.fetch(url);
+  expect(download.status).toBe(200);
+  expect(download.headers.get("x-file-sha256")).toBe(digest);
+  const received = new Uint8Array(await download.arrayBuffer());
+  expect(received.length).toBe(bytes.length);
+  expect(received[PART_SIZE + 4]).toBe((PART_SIZE + 4) % 251);
+  // The capability ends with the upload.
+  expect((await put(1, bytes.subarray(0, PART_SIZE))).status).toBe(404);
+  expect((await complete()).status).toBe(404);
+
+  // A completion that died after R2 assembled the object can be retried.
+  const interrupted = await (await start({ size: 10, sha256: digest })).json<{
+    id: string;
+    uploadUrl: string;
+  }>();
+  const sent = await exports.default.fetch(`${interrupted.uploadUrl}/1`, {
+    method: "PUT",
+    headers: { "content-length": "10" },
+    body: bytes.subarray(0, 10),
+  });
+  expect(sent.status).toBe(200);
+  const pending = await env.DB.prepare(
+    "SELECT uploadId, etag FROM upload JOIN uploadPart USING (fileId) WHERE fileId=?",
+  )
+    .bind(interrupted.id)
+    .first<{ uploadId: string; etag: string }>();
+  await env.FILES.resumeMultipartUpload(
+    `files/${interrupted.id}`,
+    pending?.uploadId ?? "",
+  ).complete([{ partNumber: 1, etag: pending?.etag ?? "" }]);
+  const retried = await complete(interrupted.uploadUrl);
+  expect(retried.status).toBe(201);
+  expect((await retried.json<{ file: { size: number } }>()).file.size).toBe(10);
+
+  const abandoned = await (
+    await start({ size: 10, sha256: digest, retentionSeconds: 60 })
+  ).json<{ id: string; uploadUrl: string; expiresAt: number }>();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(abandoned.expiresAt);
+  expect((await put(1, bytes.subarray(0, 10))).status).toBe(404);
+  await worker.scheduled({} as ScheduledController, env);
+  expect(
+    await env.DB.prepare("SELECT state FROM file WHERE id=?")
+      .bind(abandoned.id)
+      .first("state"),
+  ).toBe("deleted");
 });

@@ -1,0 +1,15 @@
+CREATE TABLE upload (
+  fileId TEXT PRIMARY KEY NOT NULL REFERENCES file(id) ON DELETE CASCADE,
+  tokenHash TEXT NOT NULL UNIQUE,
+  uploadId TEXT NOT NULL,
+  partSize INTEGER NOT NULL,
+  retention INTEGER NOT NULL,
+  public INTEGER NOT NULL,
+  completingAt INTEGER
+);
+CREATE TABLE uploadPart (
+  fileId TEXT NOT NULL REFERENCES file(id) ON DELETE CASCADE,
+  part INTEGER NOT NULL,
+  etag TEXT NOT NULL,
+  PRIMARY KEY (fileId, part)
+);
