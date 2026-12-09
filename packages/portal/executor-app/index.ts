@@ -50,17 +50,12 @@ const cloudflare = defineProvider({
     }),
   },
   async health({ account, fetch, signal }) {
-    const response = await fetch(
-      "https://api.cloudflare.com/client/v4/user/tokens/verify",
-      {
-        signal,
-        headers: { Authorization: `Bearer ${account.fields.token}` },
-      },
-    );
+    const response = await fetch("https://api.cloudflare.com/client/v4/user/tokens/verify", {
+      signal,
+      headers: { Authorization: `Bearer ${account.fields.token}` },
+    });
     if (!response.ok && response.status === 401)
-      throw new Error(
-        "Cloudflare rejected this API token. Create a fresh one and link again.",
-      );
+      throw new Error("Cloudflare rejected this API token. Create a fresh one and link again.");
     return {};
   },
 });
@@ -77,18 +72,12 @@ async function cfApi(
   token: string,
   init?: { method?: string; body?: unknown },
 ) {
-  const response = await ctx.fetch(
-    `https://api.cloudflare.com/client/v4${path}`,
-    {
-      method: init?.method ?? "GET",
-      signal: ctx.signal,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-      },
-      body: init?.body === undefined ? undefined : JSON.stringify(init.body),
-    },
-  );
+  const response = await ctx.fetch(`https://api.cloudflare.com/client/v4${path}`, {
+    method: init?.method ?? "GET",
+    signal: ctx.signal,
+    headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+  });
   const decoded = await decodeJson(response, CFApiResult);
   if (decoded.success !== true)
     throw new Error(`Cloudflare API failed: ${JSON.stringify(decoded.errors)}`);
@@ -107,13 +96,9 @@ const provision = mutation(
   },
   async (ctx: MutationCtx, { machine, domain }) => {
     if (!machinePattern.test(machine))
-      throw new Error(
-        "Machine name must be lowercase letters, digits and dashes (max 20).",
-      );
+      throw new Error("Machine name must be lowercase letters, digits and dashes (max 20).");
     if (!domainPattern.test(domain))
-      throw new Error(
-        "Valid base domain required, e.g. preview.example.com",
-      );
+      throw new Error("Valid base domain required, e.g. preview.example.com");
     const { token, accountId, zoneId } = ctx.app.accounts.cloudflare.fields;
     const portalDomain = `${machine}.${domain}`;
     const tunnel = await cfApi(
@@ -218,11 +203,7 @@ const revoke = mutation(
     await cfApi(ctx, `/accounts/${accountId}/cfd_tunnel/${row.tunnel_id}`, token, {
       method: "DELETE",
     }).catch(() => undefined);
-    ctx.sql.exec(
-      "UPDATE machines SET revoked_at = ? WHERE id = ?",
-      Date.now(),
-      String(row.id),
-    );
+    ctx.sql.exec("UPDATE machines SET revoked_at = ? WHERE id = ?", Date.now(), String(row.id));
     return { revoked: machine };
   },
 );
@@ -231,16 +212,10 @@ const list = query(
   { description: "List provisioned portal machines (no secrets).", input: object({}) },
   async (ctx: QueryCtx) =>
     ctx.sql
-      .exec(
+      .exec<{ machine: string; portal_domain: string; tunnel_id: string; created_at: number; revoked_at: number | null }>(
         "SELECT machine, portal_domain, tunnel_id, created_at, revoked_at FROM machines ORDER BY created_at DESC LIMIT 100",
       )
-      .toArray() as Array<{
-      machine: string;
-      portal_domain: string;
-      tunnel_id: string;
-      created_at: number;
-      revoked_at: number | null;
-    }>,
+      .toArray(),
 );
 
 export default defineApp(requirements, {
