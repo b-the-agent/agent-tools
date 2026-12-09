@@ -10,6 +10,7 @@ import {
 import { dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { hashPin } from "./auth.js";
+import { normalizeTunnelConfig } from "./tunnel.js";
 
 export function defaultPaths(env = process.env) {
   const home = env.HOME || homedir();
@@ -80,6 +81,21 @@ export async function initConfig(options, pin) {
       "Config, state, socket and workspace paths must be absolute",
     );
   config.workspaceRoot = await realpath(config.workspaceRoot);
+  if (
+    options["tunnel-mode"] !== undefined ||
+    options["tunnel-token-file"] !== undefined ||
+    options["tunnel-id"] !== undefined ||
+    options["tunnel-credentials-file"] !== undefined ||
+    options.cloudflared !== undefined
+  ) {
+    config.tunnel = normalizeTunnelConfig({
+      mode: options["tunnel-mode"],
+      binary: options.cloudflared,
+      tokenFile: options["tunnel-token-file"],
+      tunnelId: options["tunnel-id"],
+      credentialsFile: options["tunnel-credentials-file"],
+    });
+  }
   const pinHash = await hashPin(pin);
   config.signingKey = randomBytes(32).toString("hex");
   await mkdir(dirname(configPath), { recursive: true, mode: 0o700 });

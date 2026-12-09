@@ -21,13 +21,18 @@ try {
       "state-dir": { type: "string" },
       socket: { type: "string" },
       "id-prefix": { type: "string" },
+      "tunnel-mode": { type: "string" },
+      "tunnel-token-file": { type: "string" },
+      "tunnel-id": { type: "string" },
+      "tunnel-credentials-file": { type: "string" },
+      cloudflared: { type: "string" },
       "pin-stdin": { type: "boolean" },
       help: { type: "boolean" },
     },
   });
   if (values.help || positionals.length !== 1) {
     console.log(
-      "Usage: portal <start|expose|list|status|logs|restart|stop|login-url|set-pin> [--config PATH] [--name NAME] [--cwd DIR --command COMMAND] [--port PORT] [--thread THREAD] [--pin-stdin]\nportal init --domain preview.example.com --workspace /absolute/workspace [--config PATH --state-dir DIR --socket PATH --login-host HOST --id-prefix p- --port 8787] [--pin-stdin]\ninit and set-pin use a hidden terminal prompt. set-pin --name NAME changes only that portal's PIN without restarting it; omit --name to rotate the shared PIN. --pin-stdin reads a PIN from stdin (also supported by start/expose). Thread defaults to AMP_THREAD_ID and is required for named portals. Login URLs are sensitive and expire after 60 seconds. Run portal-server separately; HTTPS ingress and DNS must be configured externally.",
+      "Usage: portal <start|expose|list|status|logs|restart|stop|login-url|set-pin> [--config PATH] [--name NAME] [--cwd DIR --command COMMAND] [--port PORT] [--thread THREAD] [--pin-stdin]\nportal init --domain preview.example.com --workspace /absolute/workspace [--config PATH --state-dir DIR --socket PATH --login-host HOST --id-prefix p- --port 8787] [--pin-stdin]\nStandalone Cloudflare tunnel ingress (replaces an external reverse proxy): [--tunnel-mode token --tunnel-token-file /abs/token] or [--tunnel-mode credentials --tunnel-id UUID --tunnel-credentials-file /abs/creds.json] [--cloudflared PATH]; the daemon then runs cloudflared itself and stops it on shutdown.\ninit and set-pin use a hidden terminal prompt. set-pin --name NAME changes only that portal's PIN without restarting it; omit --name to rotate the shared PIN. --pin-stdin reads a PIN from stdin (also supported by start/expose). Thread defaults to AMP_THREAD_ID and is required for named portals. Login URLs are sensitive and expire after 60 seconds. Run portal-server separately; HTTPS ingress and DNS must be configured externally.",
     );
     process.exitCode = values.help ? 0 : 1;
   } else {
