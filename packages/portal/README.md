@@ -11,19 +11,67 @@ authenticate with a provider, or expose anything.
 - Node.js 22.12 or newer, macOS or Linux, and `/bin/bash` for managed commands.
 - A workspace directory whose applications you trust. Commands run as the daemon
   user with its environment and permissions; this is **not a sandbox**.
-- Your own domain, wildcard DNS and an **external HTTPS ingress** with a valid
-  certificate covering `*.preview.example.com`. Route that wildcard (including
-  `login.preview.example.com`) to the daemon, preserving the original Host header
-  and WebSocket upgrades. A different login host needs its own DNS/certificate.
-  Block direct public access to the daemon's plain HTTP listener. Disable edge
-  caching and honor `Cache-Control: no-store`; do not log login-ticket query strings.
+- Your own domain with wildcard DNS covering `*.preview.example.com` and
+  `login.preview.example.com`, reachable over HTTPS with a valid certificate.
+  Two ingress options: portal can run its own **Cloudflare Tunnel** connector
+  (standalone; see the tunnel section below), or you route the wildcard through
+  your own reverse proxy that preserves the original Host header and WebSocket
+  upgrades. A different login host needs its own DNS/certificate.
+  Block direct public access to the daemon's plain HTTP listener either way.
+  Disable edge caching and honor `Cache-Control: no-store`; do not log
+  login-ticket query strings.
 
-There is no automatic tunnel, certificate issuance, DNS registration, or provider
-integration. Ingress may be your own reverse proxy or a separately configured
-tunnel. The default listener is `127.0.0.1:8787`. Configure ingress on the same
-machine or arrange a trusted private connection explicitly. Public preview URLs
-always use HTTPS; plain HTTP alone is not a complete deployment (session cookies
-are Secure). DNS, TLS and any provider costs remain your responsibility.
+Portal never downloads executables, creates provider accounts, or mutates DNS
+on its own; the tunnel binary is user-installed and DNS records are a one-time
+step. The default listener is `127.0.0.1:8787`. Ingress lives on the same
+machine or a trusted private connection. Public preview URLs always use HTTPS;
+plain HTTP alone is not a complete deployment (session cookies are Secure).
+DNS, TLS and any provider costs remain your responsibility.
+
+## Standalone Cloudflare Tunnel ingress
+
+Portal can supervise its own `cloudflared` connector as a child of the daemon,
+so previews are reachable with no reverse proxy on the machine. Install the
+`cloudflared` binary yourself (PATH or `--cloudflared /absolute/path`); the
+daemon runs it with `--no-autoupdate`, never downloads it, and stops it on
+shutdown. If cloudflared exits immediately at startup, the daemon exits with a
+clear error instead of serving an unreachable preview.
+
+**Token mode** — the tunnel and its public hostnames are managed in the
+Cloudflare Zero Trust dashboard:
+
+```sh
+portal init --domain preview.example.com --workspace "$HOME/workspaces" \
+  --tunnel-mode token --tunnel-token-file "$HOME/.cloudflared/portal.token" \
+  --pin-stdin
+```
+
+The daemon runs `cloudflared tunnel --no-autoupdate run` with `TUNNEL_TOKEN` in
+the child environment: the token is read from the recorded file at startup and
+never appears in argv, logs, or config.json. In the dashboard, point
+`*.preview.example.com` and `login.preview.example.com` at
+`http://localhost:8787`. Host headers and WebSocket upgrades pass through.
+
+**Credentials mode** — local ingress rules, one-time DNS routing:
+
+```sh
+portal init --domain preview.example.com --workspace "$HOME/workspaces" \
+  --tunnel-mode credentials \
+  --tunnel-id <TUNNEL-UUID> \
+  --tunnel-credentials-file "$HOME/.cloudflared/tunnel.json" \
+  --pin-stdin
+```
+
+The daemon writes `<stateDir>/cloudflared.yml` (mode 0600) with ingress rules
+for `login.<domain>`, the portal wildcard `*.<domain>`, and a 404 catch-all,
+then runs `cloudflared tunnel --no-autoupdate --config <stateDir>/cloudflared.yml
+run`. Route DNS once with the one-time `cloudflared login` certificate:
+`cloudflared tunnel route dns <tunnel> login.preview.example.com` and
+`cloudflared tunnel route dns <tunnel> "*.preview.example.com"`.
+
+Quick tunnels (`trycloudflare.com`) are intentionally unsupported: they issue a
+single random hostname, which cannot express the per-portal subdomain and login
+host routing this package is built around.
 
 ## Build and initialize
 
@@ -32,7 +80,8 @@ From this repository, install dependencies using the root workspace workflow, th
 ```sh
 npm run build --workspace @agent-tools/portal
 node packages/portal/dist/cli.mjs init \
-  --domain preview.example.com --workspace "$HOME/workspaces"
+  --domain preview.example.com --workspace "$HOME/workspaces" \
+  --tunnel-mode token --tunnel-token-file "$HOME/.cloudflared/portal.token"
 node packages/portal/dist/daemon.mjs
 ```
 
@@ -138,8 +187,7 @@ Migrated from the standalone `raygen-portals` source at revision
 `1cfbf9a73df07bb10b9eaefccf7a436674270be1`. The public copy includes implementation,
 tests and build configuration, not private runtime configuration, state, history,
 or machine-specific operations documentation. The routing-prefix adaptation is
-carried forward without changing persisted record IDs. Dependency license notices
-are retained in generated bundles by esbuild.
+carried forward without changing persisted record IDs.
 
 This package does not replace or restart any existing installation. For a planned
 migration, separately back up private config and the entire state directory
