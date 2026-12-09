@@ -187,7 +187,8 @@ Migrated from the standalone `raygen-portals` source at revision
 `1cfbf9a73df07bb10b9eaefccf7a436674270be1`. The public copy includes implementation,
 tests and build configuration, not private runtime configuration, state, history,
 or machine-specific operations documentation. The routing-prefix adaptation is
-carried forward without changing persisted record IDs.
+carried forward without changing persisted record IDs. Dependency license notices
+are retained in generated bundles by esbuild.
 
 This package does not replace or restart any existing installation. For a planned
 migration, separately back up private config and the entire state directory
