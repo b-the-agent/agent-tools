@@ -94,6 +94,7 @@ callback helper.
 
 ```sh
 npm run format
+npm run types --workspace @agent-tools/uploads
 npm run check
 npm test
 npm run build
